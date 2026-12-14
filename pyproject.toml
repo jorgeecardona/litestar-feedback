@@ -19,10 +19,7 @@ classifiers = [
     "Framework :: Pytest",
     "Typing :: Typed",
 ]
-dependencies = [
-    "litestar>=2.23",
-    "sqlalchemy[asyncio]>=2.0.30",
-]
+dependencies = ["litestar>=2.23"]
 
 [project.optional-dependencies]
 # Replay needs nothing beyond the base install today. The extra exists so a host can say
@@ -60,9 +57,7 @@ dev = [
     "ruff>=0.6",
     "pyright[nodejs]>=1.1.390",
     "pytest>=8",
-    "aiosqlite>=0.20",
     "httpx>=0.27",
-    "alembic>=1.13",
     "prodc>=0.11.4,<0.12",
 ]
 

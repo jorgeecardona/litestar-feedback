@@ -21,7 +21,6 @@ from litestar.status_codes import (
     HTTP_413_REQUEST_ENTITY_TOO_LARGE,
     HTTP_422_UNPROCESSABLE_ENTITY,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.replay.adapter import ReplayAdapter, ReplayConfig
@@ -38,6 +37,7 @@ from litestar_feedback.replay.service import (
     SessionOwnedElsewhere,
     TooLarge,
 )
+from litestar_feedback.replay.stores import ReplayStore
 
 audit = logging.getLogger("litestar_feedback.replay.audit")
 
@@ -113,11 +113,9 @@ class ReplayRuntime:
     adapter: ReplayAdapter
     config: ReplayConfig
 
-    def service(self, session: AsyncSession) -> ReplayService:
-        """Return a ``ReplayService`` bound to ``session``."""
-        return ReplayService(
-            session=session, config=self.config, chunk_store=self.adapter.chunk_store
-        )
+    def service(self, store: ReplayStore) -> ReplayService:
+        """Return a ``ReplayService`` bound to ``store``."""
+        return ReplayService(store=store, config=self.config, chunk_store=self.adapter.chunk_store)
 
     async def operator(self, request: AnyRequest) -> Caller:
         """Return the caller, or raise 403 when they are not an operator."""
@@ -139,8 +137,8 @@ async def ingest(
     caller = await rt.adapter.caller(request)
     if rt.adapter.consent is not None and not await rt.adapter.consent(caller, request):
         raise PermissionDeniedException("recording consent not given")
-    async with rt.adapter.session(caller) as session:
-        return await rt.service(session).ingest(
+    async with rt.adapter.store(caller) as store:
+        return await rt.service(store).ingest(
             caller,
             Chunk(
                 session_id=data.session_id,
@@ -168,8 +166,8 @@ async def list_sessions(
     caller = await rt.operator(request)
     audit.info("%s listed replay sessions", caller.actor)
     page = max(1, min(limit or DEFAULT_PAGE, rt.config.list_limit))
-    async with rt.adapter.session(caller) as session:
-        rows = await rt.service(session).list_sessions(
+    async with rt.adapter.store(caller) as store:
+        rows = await rt.service(store).list_sessions(
             scope_id=scope_id, user_id=user_id, limit=page, offset=offset
         )
         return [_session_out(r) for r in rows]
@@ -186,8 +184,8 @@ async def play(
     rt = feedback_replay
     caller = await rt.operator(request)
     audit.info("%s viewed replay session %s", caller.actor, session_id)
-    async with rt.adapter.session(caller) as session:
-        result = await rt.service(session).playback(session_id, offset_ms=offset_ms)
+    async with rt.adapter.store(caller) as store:
+        result = await rt.service(store).playback(session_id, offset_ms=offset_ms)
         return PlaybackOut(
             session=_session_out(result.session),
             events=result.events,
@@ -203,8 +201,8 @@ async def delete_session(
     rt = feedback_replay
     caller = await rt.operator(request)
     audit.info("%s deleted replay session %s", caller.actor, session_id)
-    async with rt.adapter.session(caller) as session:
-        if not await rt.service(session).delete_session(session_id):
+    async with rt.adapter.store(caller) as store:
+        if not await rt.service(store).delete_session(session_id):
             raise NotFoundException(f"replay session {session_id} not found")
 
 
@@ -215,8 +213,8 @@ async def heatmap_pages(
     """List page paths and viewport buckets that have clicks."""
     rt = feedback_replay
     caller = await rt.operator(request)
-    async with rt.adapter.session(caller) as session:
-        return await rt.service(session).heatmap_pages(scope_id=scope_id)
+    async with rt.adapter.store(caller) as store:
+        return await rt.service(store).heatmap_pages(scope_id=scope_id)
 
 
 @get("/admin/replay/heatmap")
@@ -230,8 +228,8 @@ async def heatmap(
     """Return the click grid of one page path and viewport bucket."""
     rt = feedback_replay
     caller = await rt.operator(request)
-    async with rt.adapter.session(caller) as session:
-        return await rt.service(session).heatmap(
+    async with rt.adapter.store(caller) as store:
+        return await rt.service(store).heatmap(
             path=path, viewport_bucket=viewport_bucket, scope_id=scope_id
         )
 

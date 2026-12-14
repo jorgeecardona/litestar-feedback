@@ -12,21 +12,17 @@ uv run litestar --app examples.support_app:app run
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from litestar import Litestar, Request
 from litestar.exceptions import NotAuthorizedException
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.support import (
+    InMemorySupportStore,
     ReplyNotice,
     SupportAdapter,
-    SupportBase,
     SupportConfig,
     SupportPlugin,
 )
@@ -87,27 +83,12 @@ def make_app(
     storage: MemoryStore | None = None,
     mailer: RecordingMailer | None = None,
 ) -> Litestar:
-    """Build the app on an in-memory SQLite database."""
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-
-    @asynccontextmanager
-    async def open_session(caller: Caller) -> AsyncGenerator[AsyncSession]:
-        # A Postgres product would SET LOCAL its tenant here, from caller.scope_id.
-        async with sessions.begin() as session:
-            yield session
-
-    async def create_tables() -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(SupportBase.metadata.create_all)
-
+    """Build the app on an in-memory store. A product passes a store on its own database."""
+    memory = InMemorySupportStore()
     adapter = SupportAdapter(
-        caller=caller_from_header, session=open_session, mailer=mailer, storage=storage
+        caller=caller_from_header, store=memory.open, mailer=mailer, storage=storage
     )
-    return Litestar(
-        plugins=[SupportPlugin(adapter=adapter, config=config or SupportConfig())],
-        on_startup=[create_tables],
-    )
+    return Litestar(plugins=[SupportPlugin(adapter=adapter, config=config or SupportConfig())])
 
 
 app = make_app(storage=MemoryStore(), mailer=RecordingMailer())

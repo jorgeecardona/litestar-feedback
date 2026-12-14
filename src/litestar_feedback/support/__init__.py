@@ -3,7 +3,7 @@
 Follows ISSUES-STANDARD.md: four statuses, 14-day timers, internal notes, staged image uploads.
 """
 
-from litestar_feedback.caller import Caller, CallerResolver, SessionOpener
+from litestar_feedback.caller import Caller, CallerResolver
 from litestar_feedback.support.adapter import (
     AttachmentStore,
     Mailer,
@@ -19,7 +19,6 @@ from litestar_feedback.support.models import (
     IssueKind,
     IssueStatus,
     Side,
-    SupportBase,
 )
 from litestar_feedback.support.plugin import SupportPlugin
 from litestar_feedback.support.service import (
@@ -27,26 +26,36 @@ from litestar_feedback.support.service import (
     SupportService,
     referenced_replay_sessions,
 )
+from litestar_feedback.support.stores import (
+    DedupeConflict,
+    InMemorySupportStore,
+    NewEvent,
+    SupportStore,
+    SupportStoreOpener,
+)
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "AttachmentStore",
     "Caller",
     "CallerResolver",
+    "DedupeConflict",
     "EventType",
+    "InMemorySupportStore",
     "Issue",
     "IssueAttachment",
     "IssueEvent",
     "IssueKind",
     "IssueStatus",
     "Mailer",
+    "NewEvent",
     "ReplyNotice",
-    "SessionOpener",
     "Side",
     "SupportAdapter",
-    "SupportBase",
     "SupportConfig",
     "SupportPlugin",
     "SupportService",
+    "SupportStore",
+    "SupportStoreOpener",
     "referenced_replay_sessions",
 ]

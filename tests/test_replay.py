@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -9,17 +10,14 @@ from typing import Any, cast
 
 import msgspec
 import pytest
-import sqlalchemy as sa
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from litestar import Litestar
 from litestar.testing import TestClient
 
 from examples.replay_app import MemoryChunkStore, make_app
 from litestar_feedback.caller import Caller
-from litestar_feedback.replay import ReplayBase, ReplayConfig, ReplayPlugin
+from litestar_feedback.replay import InMemoryReplayStore, ReplayConfig, ReplayPlugin
 from litestar_feedback.replay import events as rr
-from litestar_feedback.replay.migration import create_tables, drop_tables
+from litestar_feedback.replay.testing import CASES, Case
 from tests.conftest import CUSTOMER, OPERATOR, OTHER, FakeClock
 
 Client = TestClient[Litestar]
@@ -277,7 +275,7 @@ def test_prune_keeps_sessions_live_issues_point_to(clock: FakeClock) -> None:
 
 def test_prune_with_zero_retention_keeps_everything(clock: FakeClock) -> None:
     clock.now += timedelta(days=3650)
-    for client in _client(config=ReplayConfig(clock=clock), retention_days=0):
+    for client in _client(config=ReplayConfig(clock=clock, retention_days=0)):
         ingest(client, uuid.uuid4(), 0, [meta(T0)])
         assert client.blocking_portal.call(_replay(client).prune, SYSTEM).deleted == 0
 
@@ -308,31 +306,14 @@ def test_list_sessions_filters_by_scope(client: Client) -> None:
     assert [r["id"] for r in rows] == [str(b)]
 
 
-# -- migration ---------------------------------------------------------------------------
-
-TABLES = ("replay_sessions", "replay_chunks", "replay_clicks")
+# -- the store conformance cases ---------------------------------------------------------
 
 
-def _shape(conn: sa.Connection) -> dict[str, Any]:
-    inspector = sa.inspect(conn)
-    return {
-        table: (
-            {(c["name"], bool(c["nullable"])) for c in inspector.get_columns(table)},
-            {i["name"] for i in inspector.get_indexes(table)},
-        )
-        for table in TABLES
-    }
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.__name__)
+def test_in_memory_store_passes_every_case(case: Case) -> None:
+    async def run() -> None:
+        store = InMemoryReplayStore()
+        async with store.open(SYSTEM) as opened:
+            await case(opened)
 
-
-def test_migration_matches_models() -> None:
-    migrated = sa.create_engine("sqlite://")
-    with migrated.begin() as conn:
-        create_tables(Operations(MigrationContext.configure(conn)))
-        from_migration = _shape(conn)
-    modelled = sa.create_engine("sqlite://")
-    with modelled.begin() as conn:
-        ReplayBase.metadata.create_all(conn)
-        assert from_migration == _shape(conn)
-    with migrated.begin() as conn:
-        drop_tables(Operations(MigrationContext.configure(conn)))
-        assert sa.inspect(conn).get_table_names() == []
+    asyncio.run(run())

@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from litestar_feedback.caller import CallerResolver, SessionOpener
+from litestar_feedback.caller import CallerResolver
+from litestar_feedback.support.stores import SupportStoreOpener
 
 
 class AttachmentStore(Protocol):
@@ -57,14 +58,15 @@ class SupportAdapter:
 
     Attributes:
         caller: Maps a request to a ``Caller``: scope, user, actor label, operator flag.
-        session: Opens a transaction for that caller. Set row-level security here.
+        store: Opens a unit of work on your ``SupportStore`` for that caller. Set
+            row-level security here.
         mailer: Notifies customers about operator replies. None records ``no_mailer`` on the
             event and sends nothing.
         storage: Object store for screenshots. None makes ``POST /issue-attachments`` return 503.
     """
 
     caller: CallerResolver
-    session: SessionOpener
+    store: SupportStoreOpener
     mailer: Mailer | None = None
     storage: AttachmentStore | None = None
 

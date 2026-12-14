@@ -1,33 +1,18 @@
-"""The three support tables: ``issues``, ``issue_events``, ``issue_attachments``.
+"""The support records: ``Issue``, ``IssueEvent`` and ``IssueAttachment``.
 
-They hang off their own ``SupportBase`` metadata, so they never mix with the host's models.
-Create them with ``litestar_feedback.support.migration.create_tables`` inside an Alembic
-migration, or with ``SupportBase.metadata.create_all`` in tests.
+They are frozen dataclasses. The package has no tables: your ``SupportStore`` reads and writes
+them on your own database. ``SupportService`` never changes a record. It calls a store method,
+and a later read returns the new record.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
-
-from sqlalchemy import (
-    Boolean,
-    ForeignKey,
-    Index,
-    Integer,
-    String,
-    Text,
-    UniqueConstraint,
-    text,
-)
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-from litestar_feedback._sqltypes import JSONColumn, UTCDateTime
-
-KEY_LENGTH = 64
-"""Width of the ``scope_id`` and ``user_id`` columns. Fits a UUID or a big integer as text."""
 
 
 class IssueStatus(StrEnum):
@@ -63,52 +48,33 @@ class EventType(StrEnum):
     STATUS_CHANGE = "status_change"
 
 
-class SupportBase(DeclarativeBase):
-    """Declarative base of the support tables."""
-
-
-class Issue(SupportBase):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Issue:
     """One customer issue: the header of a thread.
 
     Never write ``status`` directly. ``SupportService.set_status`` checks the transition and
-    writes the ``status_change`` event.
+    writes the ``status_change`` event. ``scope_id`` and ``user_id`` are text so that UUID and
+    integer keys both fit. ``follows_id`` is the closed issue this one continues.
     """
 
-    __tablename__ = "issues"
-    __table_args__ = (
-        # One live issue per (scope, dedupe_key). Closed issues do not count. (ISSUES-STANDARD)
-        Index(
-            "uq_issues_scope_dedupe_live",
-            "scope_id",
-            "dedupe_key",
-            unique=True,
-            postgresql_where=text("status <> 'closed' AND dedupe_key IS NOT NULL"),
-            sqlite_where=text("status <> 'closed' AND dedupe_key IS NOT NULL"),
-        ),
-        # The timer sweep reads issues by status and age.
-        Index("ix_issues_status_updated_at", "status", "updated_at"),
-    )
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    scope_id: Mapped[str] = mapped_column(String(KEY_LENGTH), index=True)
-    user_id: Mapped[str | None] = mapped_column(String(KEY_LENGTH), index=True)
-    kind: Mapped[str | None] = mapped_column(String(24))
-    title: Mapped[str | None] = mapped_column(String(200))
-    body: Mapped[str] = mapped_column(Text)
-    source: Mapped[str] = mapped_column(String(16))
-    status: Mapped[str] = mapped_column(String(20))
-    context: Mapped[dict[str, Any] | None] = mapped_column(JSONColumn)
-    dedupe_key: Mapped[str | None] = mapped_column(String(200))
-    register_ref: Mapped[str | None] = mapped_column(Text)
-    # The closed issue this one continues. A closed thread takes no replies. (ISSUES-STANDARD)
-    follows_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("issues.id", ondelete="SET NULL"), index=True
-    )
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
-    updated_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    id: uuid.UUID
+    scope_id: str
+    user_id: str | None = None
+    kind: str | None = None
+    title: str | None = None
+    body: str
+    source: str
+    status: str
+    context: Mapping[str, Any] | None = None
+    dedupe_key: str | None = None
+    register_ref: str | None = None
+    follows_id: uuid.UUID | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
-class IssueEvent(SupportBase):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IssueEvent:
     """One item in a thread: the opening message, a comment, or a status change.
 
     ``seq`` numbers the events of one issue from 1. It orders the thread even when two events
@@ -117,44 +83,34 @@ class IssueEvent(SupportBase):
     ``internal`` events are operator notes. Customer routes never return them.
     """
 
-    __tablename__ = "issue_events"
-    __table_args__ = (UniqueConstraint("issue_id", "seq", name="uq_issue_events_issue_seq"),)
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    issue_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("issues.id", ondelete="CASCADE"), index=True
-    )
-    seq: Mapped[int] = mapped_column(Integer)
-    author_side: Mapped[str] = mapped_column(String(10))
-    event_type: Mapped[str] = mapped_column(String(16))
-    actor: Mapped[str] = mapped_column(String(255))
-    body: Mapped[str | None] = mapped_column(Text)
-    internal: Mapped[bool] = mapped_column(Boolean, default=False)
-    notified_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
-    notify_skipped_reason: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    id: uuid.UUID
+    issue_id: uuid.UUID
+    seq: int
+    author_side: str
+    event_type: str
+    actor: str
+    body: str | None = None
+    internal: bool = False
+    notified_at: datetime | None = None
+    notify_skipped_reason: str | None = None
+    created_at: datetime
 
 
-class IssueAttachment(SupportBase):
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IssueAttachment:
     """An uploaded image, staged until an event claims it.
 
-    The bytes live in the host's object store under ``object_key``. ``event_id`` is NULL while
+    The bytes live in the host's object store under ``object_key``. ``event_id`` is None while
     the upload is staged. ``scope_id`` and ``user_id`` record the uploader, so only they can
     attach it.
     """
 
-    __tablename__ = "issue_attachments"
-
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    scope_id: Mapped[str] = mapped_column(String(KEY_LENGTH), index=True)
-    user_id: Mapped[str | None] = mapped_column(String(KEY_LENGTH), index=True)
-    issue_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("issues.id", ondelete="CASCADE"), index=True
-    )
-    event_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("issue_events.id", ondelete="CASCADE"), index=True
-    )
-    object_key: Mapped[str] = mapped_column(String(512))
-    mime_type: Mapped[str] = mapped_column(String(60))
-    size_bytes: Mapped[int] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    id: uuid.UUID
+    scope_id: str
+    user_id: str | None = None
+    issue_id: uuid.UUID | None = None
+    event_id: uuid.UUID | None = None
+    object_key: str
+    mime_type: str
+    size_bytes: int
+    created_at: datetime

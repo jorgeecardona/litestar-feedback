@@ -6,36 +6,29 @@ import asyncio
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from litestar import Litestar
 from litestar.testing import TestClient
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from examples.support_app import MemoryStore, RecordingMailer, caller_from_header, make_app
 from litestar_feedback.caller import Caller
 from litestar_feedback.support import (
-    IssueAttachment,
-    IssueEvent,
+    InMemorySupportStore,
     IssueStatus,
     ReplyNotice,
     Side,
     SupportAdapter,
-    SupportBase,
     SupportConfig,
     SupportPlugin,
     SupportService,
+    SupportStore,
     referenced_replay_sessions,
 )
-from litestar_feedback.support.migration import create_tables, drop_tables
 from litestar_feedback.support.service import NewIssue
+from litestar_feedback.support.testing import CASES, RACE_CASES, Case
 from tests.conftest import CUSTOMER, OPERATOR, FakeClock
 
 pytest_plugins = ["pytester"]
@@ -221,26 +214,19 @@ def test_no_mailer_is_recorded() -> None:
 
 
 def test_failed_commit_sends_no_mail() -> None:
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    memory = InMemorySupportStore()
     fail = {"commit": False}
 
     @asynccontextmanager
-    async def open_session(caller: Caller) -> AsyncGenerator[AsyncSession]:
-        async with sessions.begin() as session:
-            yield session
+    async def open_store(caller: Caller) -> AsyncGenerator[SupportStore]:
+        async with memory.open(caller) as store:
+            yield store
             if fail["commit"]:
                 raise RuntimeError("commit failed")
 
-    async def setup() -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(SupportBase.metadata.create_all)
-
     mailer = RecordingMailer()
-    adapter = SupportAdapter(caller=caller_from_header, session=open_session, mailer=mailer)
-    app = Litestar(
-        plugins=[SupportPlugin(adapter=adapter, config=SupportConfig())], on_startup=[setup]
-    )
+    adapter = SupportAdapter(caller=caller_from_header, store=open_store, mailer=mailer)
+    app = Litestar(plugins=[SupportPlugin(adapter=adapter, config=SupportConfig())])
     with TestClient(app=app) as client:
         issue = _open(client)
         fail["commit"] = True
@@ -256,31 +242,24 @@ def test_failed_commit_sends_no_mail() -> None:
 
 def test_mail_is_sent_after_commit() -> None:
     committed: list[bool] = []
+    seen_commit = {"done": False}
 
     class _Checking:
         async def send_reply(self, notice: ReplyNotice) -> bool:
             committed.append(seen_commit["done"])
             return True
 
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
-    seen_commit = {"done": False}
+    memory = InMemorySupportStore()
 
     @asynccontextmanager
-    async def open_session(caller: Caller) -> AsyncGenerator[AsyncSession]:
+    async def open_store(caller: Caller) -> AsyncGenerator[SupportStore]:
         seen_commit["done"] = False
-        async with sessions.begin() as session:
-            yield session
+        async with memory.open(caller) as store:
+            yield store
         seen_commit["done"] = True
 
-    async def setup() -> None:
-        async with engine.begin() as conn:
-            await conn.run_sync(SupportBase.metadata.create_all)
-
-    adapter = SupportAdapter(caller=caller_from_header, session=open_session, mailer=_Checking())
-    app = Litestar(
-        plugins=[SupportPlugin(adapter=adapter, config=SupportConfig())], on_startup=[setup]
-    )
+    adapter = SupportAdapter(caller=caller_from_header, store=open_store, mailer=_Checking())
+    app = Litestar(plugins=[SupportPlugin(adapter=adapter, config=SupportConfig())])
     with TestClient(app=app) as client:
         issue = _open(client)
         event = _reply(client, issue["id"])
@@ -341,17 +320,12 @@ def test_attachment_url_comes_from_store() -> None:
 CUSTOMER_CALLER = Caller(scope_id="tenant-a", user_id="user-a", actor="customer@a.test")
 
 
-def _with_session(
-    work: Callable[[async_sessionmaker[AsyncSession]], Awaitable[None]],
-) -> None:
+def _with_store(work: Callable[[SupportStore], Awaitable[None]]) -> None:
+    memory = InMemorySupportStore()
+
     async def main() -> None:
-        engine = create_async_engine("sqlite+aiosqlite://")
-        async with engine.begin() as conn:
-            await conn.run_sync(SupportBase.metadata.create_all)
-        try:
-            await work(async_sessionmaker(engine, expire_on_commit=False))
-        finally:
-            await engine.dispose()
+        async with memory.open(CUSTOMER_CALLER) as store:
+            await work(store)
 
     asyncio.run(main())
 
@@ -359,133 +333,111 @@ def _with_session(
 def test_import_issue_is_seeded_and_not_rate_limited(clock: FakeClock) -> None:
     config = SupportConfig(clock=clock, rate_limit_count=1)
 
-    async def work(sessions: async_sessionmaker[AsyncSession]) -> None:
-        async with sessions.begin() as session:
-            svc = SupportService(session=session, config=config)
-            old = await svc.import_issue(
-                scope_id="tenant-a",
-                user_id="user-a",
-                actor="customer@a.test",
-                body="from the old feedback table",
-                created_at=clock.now,
-            )
-            events = (await session.scalars(sa.select(IssueEvent))).all()
-            assert [e.notify_skipped_reason for e in events] == ["seeded"]
-            assert old.created_at == clock.now
-            issue, created = await svc.open_issue(CUSTOMER_CALLER, NewIssue(body="new one"))
-            assert created
-            assert issue.status == IssueStatus.OPEN
+    async def work(store: SupportStore) -> None:
+        svc = SupportService(store=store, config=config)
+        old = await svc.import_issue(
+            scope_id="tenant-a",
+            user_id="user-a",
+            actor="customer@a.test",
+            body="from the old feedback table",
+            created_at=clock.now,
+        )
+        events = await store.list_events(old.id, include_internal=True)
+        assert [e.notify_skipped_reason for e in events] == ["seeded"]
+        assert old.created_at == clock.now
+        issue, created = await svc.open_issue(CUSTOMER_CALLER, NewIssue(body="new one"))
+        assert created
+        assert issue.status == IssueStatus.OPEN
 
-    _with_session(work)
+    _with_store(work)
 
 
 def test_forget_user_deletes_screenshots_and_unlinks_issues(clock: FakeClock) -> None:
-    store = MemoryStore()
+    objects = MemoryStore()
     config = SupportConfig(clock=clock)
 
-    async def work(sessions: async_sessionmaker[AsyncSession]) -> None:
-        async with sessions.begin() as session:
-            svc = SupportService(session=session, config=config, storage=store)
-            att = await svc.upload(CUSTOMER_CALLER, data=b"png", mime_type="image/png")
-            issue, _ = await svc.open_issue(
-                CUSTOMER_CALLER, NewIssue(body="x", attachment_ids=(att.id,))
-            )
-            assert await svc.forget_user("user-a") == 1
-            assert store.objects == {}
-            await session.refresh(issue)
-            assert issue.user_id is None
+    async def work(store: SupportStore) -> None:
+        svc = SupportService(store=store, config=config, storage=objects)
+        att = await svc.upload(CUSTOMER_CALLER, data=b"png", mime_type="image/png")
+        issue, _ = await svc.open_issue(
+            CUSTOMER_CALLER, NewIssue(body="x", attachment_ids=(att.id,))
+        )
+        assert await svc.forget_user("user-a") == 1
+        assert objects.objects == {}
+        reloaded = await store.get_issue(issue.id)
+        assert reloaded is not None
+        assert reloaded.user_id is None
 
-    _with_session(work)
+    _with_store(work)
 
 
 def test_reap_staged_keeps_bound_uploads(clock: FakeClock) -> None:
-    store = MemoryStore()
+    objects = MemoryStore()
     config = SupportConfig(clock=clock)
 
-    async def work(sessions: async_sessionmaker[AsyncSession]) -> None:
-        async with sessions.begin() as session:
-            svc = SupportService(session=session, config=config, storage=store)
-            stale = await svc.upload(CUSTOMER_CALLER, data=b"1", mime_type="image/png")
-            bound = await svc.upload(CUSTOMER_CALLER, data=b"2", mime_type="image/png")
-            await svc.open_issue(CUSTOMER_CALLER, NewIssue(body="x", attachment_ids=(bound.id,)))
-            clock.advance(timedelta(hours=25))
-            assert await svc.reap_staged() == 1
-            left = (await session.scalars(sa.select(IssueAttachment.id))).all()
-            assert left == [bound.id]
-            assert stale.object_key not in store.objects
+    async def work(store: SupportStore) -> None:
+        svc = SupportService(store=store, config=config, storage=objects)
+        stale = await svc.upload(CUSTOMER_CALLER, data=b"1", mime_type="image/png")
+        bound = await svc.upload(CUSTOMER_CALLER, data=b"2", mime_type="image/png")
+        await svc.open_issue(CUSTOMER_CALLER, NewIssue(body="x", attachment_ids=(bound.id,)))
+        clock.advance(timedelta(hours=25))
+        assert await svc.reap_staged() == 1
+        left = await store.list_user_attachments("user-a")
+        assert [r.id for r in left] == [bound.id]
+        assert stale.object_key not in objects.objects
 
-    _with_session(work)
+    _with_store(work)
 
 
 def test_referenced_replay_sessions(clock: FakeClock) -> None:
     config = SupportConfig(clock=clock)
     live, closed = uuid.uuid4(), uuid.uuid4()
 
-    async def work(sessions: async_sessionmaker[AsyncSession]) -> None:
-        async with sessions.begin() as session:
-            svc = SupportService(session=session, config=config)
-            await svc.open_issue(
-                CUSTOMER_CALLER, NewIssue(body="a", context={"replay_session_id": str(live)})
-            )
-            gone, _ = await svc.open_issue(
-                CUSTOMER_CALLER, NewIssue(body="b", context={"replay_session_id": str(closed)})
-            )
-            await svc.set_status(gone, IssueStatus.CLOSED, actor="op", side=Side.OPERATOR)
-            await svc.open_issue(
-                CUSTOMER_CALLER, NewIssue(body="c", context={"replay_session_id": "not-a-uuid"})
-            )
-            assert await referenced_replay_sessions(session) == {live}
+    async def work(store: SupportStore) -> None:
+        svc = SupportService(store=store, config=config)
+        await svc.open_issue(
+            CUSTOMER_CALLER, NewIssue(body="a", context={"replay_session_id": str(live)})
+        )
+        gone, _ = await svc.open_issue(
+            CUSTOMER_CALLER, NewIssue(body="b", context={"replay_session_id": str(closed)})
+        )
+        await svc.set_status(gone, IssueStatus.CLOSED, actor="op", side=Side.OPERATOR)
+        await svc.open_issue(
+            CUSTOMER_CALLER, NewIssue(body="c", context={"replay_session_id": "not-a-uuid"})
+        )
+        assert await referenced_replay_sessions(store) == {live}
 
-    _with_session(work)
-
-
-# -- migration ---------------------------------------------------------------------------
+    _with_store(work)
 
 
-def _shape(conn: sa.Connection) -> dict[str, set[tuple[str, bool]]]:
-    inspector = sa.inspect(conn)
-    return {
-        table: {(c["name"], bool(c["nullable"])) for c in inspector.get_columns(table)}
-        for table in ("issues", "issue_events", "issue_attachments")
-    }
+def test_attachment_that_is_not_the_callers_rolls_the_issue_back() -> None:
+    memory = InMemorySupportStore()
+    objects = MemoryStore()
+
+    async def main() -> None:
+        async with memory.open(CUSTOMER_CALLER) as store:
+            svc = SupportService(store=store, config=SupportConfig(), storage=objects)
+            att = await svc.upload(CUSTOMER_CALLER, data=b"png", mime_type="image/png")
+        stranger = Caller(scope_id="tenant-a", user_id="user-b", actor="b@a.test")
+        with pytest.raises(Exception, match="unknown or already used attachment id"):
+            async with memory.open(stranger) as store:
+                svc = SupportService(store=store, config=SupportConfig(), storage=objects)
+                await svc.open_issue(stranger, NewIssue(body="x", attachment_ids=(att.id,)))
+        assert memory.issues == {}
+        assert memory.events == {}
+
+    asyncio.run(main())
 
 
-def test_migration_matches_models() -> None:
-    migrated = sa.create_engine("sqlite://")
-    with migrated.begin() as conn:
-        create_tables(Operations(MigrationContext.configure(conn)))
-        from_migration = _shape(conn)
-        indexes = {i["name"] for i in sa.inspect(conn).get_indexes("issues")}
-    modelled = sa.create_engine("sqlite://")
-    with modelled.begin() as conn:
-        SupportBase.metadata.create_all(conn)
-        from_models = _shape(conn)
-        model_indexes = {i["name"] for i in sa.inspect(conn).get_indexes("issues")}
-    assert from_migration == from_models
-    assert indexes == model_indexes
-    with migrated.begin() as conn:
-        drop_tables(Operations(MigrationContext.configure(conn)))
-        assert sa.inspect(conn).get_table_names() == []
+# -- store conformance -------------------------------------------------------------------
 
 
-def test_dedupe_index_allows_reuse_after_close() -> None:
-    engine = sa.create_engine("sqlite://")
-    SupportBase.metadata.create_all(engine)
-    now = datetime(2026, 1, 1, tzinfo=UTC)
-    row: dict[str, Any] = {
-        "scope_id": "s",
-        "body": "b",
-        "source": "monitor",
-        "dedupe_key": "k",
-        "created_at": now,
-        "updated_at": now,
-    }
-    issues = SupportBase.metadata.tables["issues"]
-    with engine.begin() as conn:
-        conn.execute(issues.insert(), [{**row, "id": uuid.uuid4(), "status": "closed"}])
-        conn.execute(issues.insert(), [{**row, "id": uuid.uuid4(), "status": "open"}])
-    with pytest.raises(IntegrityError), engine.begin() as conn:
-        conn.execute(issues.insert(), [{**row, "id": uuid.uuid4(), "status": "open"}])
+@pytest.mark.parametrize("case", [*CASES, *RACE_CASES], ids=lambda c: c.__name__)
+def test_in_memory_store_passes_the_conformance_cases(case: Case) -> None:
+    async def run() -> None:
+        await case(InMemorySupportStore().open)
+
+    asyncio.run(run())
 
 
 # -- pytest plugin -----------------------------------------------------------------------

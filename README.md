@@ -1,6 +1,6 @@
 <h1 align="center">litestar-feedback</h1>
 
-<p align="center"><strong>Add a customer support inbox and session replay to a Litestar app, stored in your own SQLAlchemy database.</strong></p>
+<p align="center"><strong>Add a customer support inbox and session replay to a Litestar app, on a database you control.</strong></p>
 
 <p align="center">
   <a href="https://pypi.org/project/litestar-feedback/"><img alt="PyPI" src="https://img.shields.io/pypi/v/litestar-feedback?style=flat-square"></a>
@@ -27,6 +27,9 @@ builds click heatmaps. Each plugin works alone.
 Use it when you want a support inbox or session replay that lives in your own database and
 runs inside your own API, not as an external service.
 
+The package has no tables and no migrations. You implement one protocol, `SupportStore` or
+`ReplayStore`, on your own tables. Your own Alembic keeps them.
+
 Status: alpha.
 
 ## Install
@@ -37,56 +40,39 @@ pip install litestar-feedback
 
 Replay needs no extra dependency. The `replay` extra exists and is empty.
 
-Requires Python 3.12+, Litestar 2.23+ and SQLAlchemy 2.0 async. No Advanced Alchemy.
+Requires Python 3.12+ and Litestar 2.23+. It does not import SQLAlchemy.
 
 ## Quickstart
 
-Add `SupportPlugin` to a Litestar app. This example uses in-memory SQLite
-(`pip install aiosqlite`):
+Add `SupportPlugin` to a Litestar app. This example keeps issues in memory, so it runs as it
+is. A real app passes a store on its own database (see [Your store](#your-store)):
 
 ```python
-from contextlib import asynccontextmanager
-
 from litestar import Litestar
 from litestar.testing import TestClient
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from litestar_feedback.support import (
     Caller,
+    InMemorySupportStore,
     SupportAdapter,
-    SupportBase,
     SupportConfig,
     SupportPlugin,
 )
 
-engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
-sessions = async_sessionmaker(engine, expire_on_commit=False)
+memory = InMemorySupportStore()
 
 
 async def caller(request):  # replace with your sign-in
     return Caller(scope_id="tenant-1", user_id="user-1", actor="user@example.com")
 
 
-@asynccontextmanager
-async def session(caller):  # one transaction per request
-    async with sessions.begin() as s:
-        yield s
-
-
-async def create_tables():  # a real app uses an Alembic migration
-    async with engine.begin() as conn:
-        await conn.run_sync(SupportBase.metadata.create_all)
-
-
 app = Litestar(
     plugins=[
         SupportPlugin(
-            adapter=SupportAdapter(caller=caller, session=session),
+            adapter=SupportAdapter(caller=caller, store=memory.open),
             config=SupportConfig(path="/v1"),
         )
     ],
-    on_startup=[create_tables],
 )
 
 with TestClient(app) as client:
@@ -98,28 +84,18 @@ with TestClient(app) as client:
 201 open
 ```
 
-Then create the tables from an Alembic migration:
-
-```python
-from alembic import op
-from litestar_feedback.support.migration import create_tables
-
-def upgrade() -> None:
-    create_tables(op)
-```
-
 A longer version with attachments and a mailer is
 [examples/support_app.py](https://gitlab.com/cardona-oss/litestar-feedback/-/blob/main/examples/support_app.py).
 
 ## Support inbox
 
-`SupportPlugin` adds three tables (`issues`, `issue_events`, `issue_attachments`) and routes
-under `/issues` and `/admin/issues`.
+`SupportPlugin` adds routes under `/issues` and `/admin/issues`. It reads and writes the records
+`Issue`, `IssueEvent` and `IssueAttachment` through your `SupportStore`.
 
 ### Wire it
 
 1. Write a function that turns a request into a `Caller`.
-2. Write a function that opens a session for that caller.
+2. Write a function that opens your store for that caller.
 3. Add the plugin.
 
 ```python
@@ -127,13 +103,10 @@ from contextlib import asynccontextmanager
 
 from litestar import Litestar, Request
 from litestar.exceptions import NotAuthorizedException
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from litestar_feedback.support import Caller, SupportAdapter, SupportConfig, SupportPlugin
 
-engine = create_async_engine("postgresql+psycopg://app@db/app")
-sessions = async_sessionmaker(engine, expire_on_commit=False)
+from myapp.support_store import PostgresSupportStore, sessions  # your own store, see below
 
 
 async def caller(request: Request) -> Caller:
@@ -149,17 +122,17 @@ async def caller(request: Request) -> Caller:
 
 
 @asynccontextmanager
-async def session(caller: Caller):
-    async with sessions.begin() as s:
+async def open_store(caller: Caller):
+    async with sessions.begin() as session:  # one transaction per request
         if not caller.is_operator:
-            await s.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": caller.scope_id})
-        yield s
+            await session.execute(set_tenant(caller.scope_id))  # row-level security
+        yield PostgresSupportStore(session)
 
 
 app = Litestar(
     plugins=[
         SupportPlugin(
-            adapter=SupportAdapter(caller=caller, session=session),
+            adapter=SupportAdapter(caller=caller, store=open_store),
             config=SupportConfig(path="/v1"),
         )
     ]
@@ -193,7 +166,7 @@ A runnable version is [examples/support_app.py](https://gitlab.com/cardona-oss/l
 | Field | Type | What it does |
 |---|---|---|
 | `caller` | `async (Request) -> Caller` | Who is calling. Raise `NotAuthorizedException` for nobody. |
-| `session` | `(Caller) -> async context manager of AsyncSession` | One transaction per request. Commit on exit, roll back on error. Set row-level security here. |
+| `store` | `(Caller) -> async context manager of SupportStore` | One unit of work per request. Commit on exit, roll back on error. Set row-level security here. |
 | `mailer` | `Mailer` or None | `async send_reply(ReplyNotice) -> bool`. False means the customer has no address. |
 | `storage` | `AttachmentStore` or None | `async put`, `delete`, `presign_get`. None makes uploads return 503. |
 
@@ -220,29 +193,42 @@ upload.
 | POST | `/admin/issues/{id}/status` | operator |
 | POST | `/admin/issues/{id}/kind` | operator |
 
-### Tables
+### Your store
 
-Call the helper from an Alembic migration:
+`SupportStore` is a protocol with 22 methods, each one query or one write. The service
+holds the rules (status moves, timers, rate limit). The store only reads and writes records.
+The methods and their rules are in the docstrings of
+[stores.py](https://gitlab.com/cardona-oss/litestar-feedback/-/blob/main/src/litestar_feedback/support/stores.py).
+
+Four rules the service relies on:
+
+- The unit of work rolls back when the block raises. The service can raise after it wrote.
+- `append_event` assigns `seq` itself. Two concurrent appends must not share a number.
+- `add_issue` raises `DedupeConflict` for a second live issue with the same `dedupe_key`.
+- `claim_attachments` claims in one statement, so two requests cannot claim the same upload.
+
+Check your store with the shipped cases. They take an opener on empty tables:
 
 ```python
-from alembic import op
-from litestar_feedback.support.migration import create_tables, drop_tables
+import pytest
+
+from litestar_feedback.support.testing import CASES, RACE_CASES
 
 
-def upgrade() -> None:
-    create_tables(op)
-
-
-def downgrade() -> None:
-    drop_tables(op)
+@pytest.mark.parametrize("case", [*CASES, *RACE_CASES], ids=lambda c: c.__name__)
+async def test_my_store(case, empty_opener):
+    await case(empty_opener)
 ```
 
-Then add your row-level security policies on `scope_id` in the same migration.
+The race cases open several units of work at once, so each one needs its own connection.
+
+Your tables, your migrations. For a SQLAlchemy starting point, read the 0.2.2 release of this
+package: `litestar_feedback/support/service.py` holds the queries, and `models.py` the columns.
 
 ### Jobs to schedule
 
 The plugin applies timers when an issue is read. A scheduler can also apply them. Build a
-`SupportService` on a session and call the method:
+`SupportService` on a store and call the method:
 
 ```python
 from litestar_feedback.support import SupportConfig, SupportService
@@ -251,8 +237,8 @@ config = SupportConfig(path="/v1")  # the same config the plugin got
 
 
 async def sweep() -> int:
-    async with sessions.begin() as s:
-        service = SupportService(session=s, config=config, storage=storage)
+    async with open_store(system_caller) as store:  # system_caller is an operator Caller
+        service = SupportService(store=store, config=config, storage=storage)
         return await service.sweep_timers()
 ```
 
@@ -323,15 +309,21 @@ The answer is `{"action": "appended" | "exists", "event_count": n}`. 403 means n
 from litestar_feedback.replay import ReplayAdapter, ReplayConfig, ReplayPlugin
 from litestar_feedback.support import referenced_replay_sessions
 
+
+async def live_issue_sessions() -> set[UUID]:
+    """Sessions that live support issues point to. Replay does not know the support store."""
+    async with open_support_store(system_caller) as store:
+        return await referenced_replay_sessions(store)
+
+
 replay = ReplayPlugin(
     adapter=ReplayAdapter(
-        caller=caller,                     # same functions as for SupportPlugin
-        session=session,
-        retention_days=30,
-        consent=has_analytics_consent,     # async (Caller, Request) -> bool
-        protected_sessions=referenced_replay_sessions,  # only if SupportPlugin is installed
+        caller=caller,  # same function as for SupportPlugin
+        store=open_replay_store,  # your ReplayStore, see "Your store" below
+        consent=has_analytics_consent,  # async (Caller, Request) -> bool
+        protected_sessions=live_issue_sessions,  # only if SupportPlugin is installed
     ),
-    config=ReplayConfig(path="/v1"),
+    config=ReplayConfig(path="/v1", retention_days=30),
 )
 app = Litestar(plugins=[replay])
 ```
@@ -339,7 +331,7 @@ app = Litestar(plugins=[replay])
 Run the jobs from your scheduler. `system_caller` is an operator `Caller`:
 
 ```python
-result = await replay.prune(system_caller)            # PruneResult(candidates, deleted, protected)
+result = await replay.prune(system_caller)  # PruneResult(candidates, deleted, protected)
 deleted = await replay.delete_user(system_caller, str(user.id))
 ```
 
@@ -350,13 +342,12 @@ A runnable version is [examples/replay_app.py](https://gitlab.com/cardona-oss/li
 | Field | Type | What it does |
 |---|---|---|
 | `caller` | `async (Request) -> Caller` | Who is calling. Operators can play back and see heatmaps. |
-| `session` | `(Caller) -> async context manager of AsyncSession` | One transaction per request. |
-| `chunk_store` | `ChunkStore` or None | `async put`, `get`, `delete`. None stores chunks in `replay_chunks.events`. |
-| `retention_days` | `int` | `prune` deletes recordings whose last event is older. 0 keeps all. |
+| `store` | `(Caller) -> async context manager of ReplayStore` | One unit of work per request. |
+| `chunk_store` | `ChunkStore` or None | `async put`, `get`, `delete`. None keeps chunk bodies in your `ReplayStore`. |
 | `consent` | `async (Caller, Request) -> bool` or None | False answers 403 and stores nothing. |
-| `protected_sessions` | `async (AsyncSession) -> set[UUID]` or None | Recordings that prune and user deletion keep. |
+| `protected_sessions` | `async () -> set[UUID]` or None | Recordings that prune and user deletion keep. |
 
-`ReplayConfig` holds `path`, the three caps, `viewport_buckets` (default `0, 640, 1024, 1440`),
+`ReplayConfig` holds `path`, `retention_days` (`prune` deletes recordings whose last event is older; 0 keeps all), the three caps, `viewport_buckets` (default `0, 640, 1024, 1440`),
 the heatmap grid size, `list_limit` and `clock`.
 
 ### Routes
@@ -373,10 +364,14 @@ the heatmap grid size, `list_limit` and `clock`.
 A heatmap is a grid: 20 columns across the viewport width, rows of 50 pixels. Click `y` is in
 viewport pixels, not page pixels: rrweb reports clicks relative to the viewport.
 
-### Tables
+### Your store
 
-`replay_sessions`, `replay_chunks`, `replay_clicks`. Create them with
-`litestar_feedback.replay.migration.create_tables(op)` in an Alembic migration.
+`ReplayStore` is a protocol in
+[replay/stores.py](https://gitlab.com/cardona-oss/litestar-feedback/-/blob/main/src/litestar_feedback/replay/stores.py).
+It has the same shape as `SupportStore`: one unit of work per request, one query or write per
+method. `add_chunk` raises `DuplicateChunk` for a repeated `(session_id, seq)`.
+`litestar_feedback.replay.testing.CASES` checks your implementation, and `InMemoryReplayStore`
+is there for tests.
 
 ## Why litestar-feedback
 
@@ -384,28 +379,29 @@ A hosted support or replay service keeps customer messages and recordings on its
 library runs inside your API and writes to your own database. Attachments go to the object store
 you pass, and reply notices go through the mailer you pass.
 
-Use a hosted service when you want a ready inbox UI. This library has routes and tables, and no
-UI.
+Use a hosted service when you want a ready inbox UI. This library has routes and store protocols,
+and no UI.
 
 ## Key features
 
 - `SupportPlugin`: customer support inbox with reply thread, rate limiting, image attachments
   and 14-day timers (`waiting_customer` becomes `resolved`, `resolved` becomes `closed`).
 - `ReplayPlugin`: rrweb session replay and click heatmaps, stored as chunks in your database.
-- Both plugins use your existing SQLAlchemy engine. No Advanced Alchemy, no external service.
+- Both plugins read and write through a store protocol that you implement. No tables, no migrations, no SQLAlchemy dependency, no external service.
 - Contract test for the support routes: inherit `SupportContract` and add five fixtures.
-- Alembic migration helpers: `create_tables(op)` and `drop_tables(op)`.
+- `InMemorySupportStore`, `InMemoryReplayStore` and shipped store cases (`testing.CASES`).
 - Each plugin works without the other.
 
 ## Limits
 
 - No prebuilt inbox or replay viewer UI.
 - Status is alpha: the API can change between releases.
-- Replay stores chunk bodies as JSON in `replay_chunks.events`. For high recording volume, pass a
-  `ChunkStore` (your wrapper around S3 or another blob store) so the table holds only keys.
+- For high recording volume, pass a `ChunkStore` (your wrapper around S3 or another blob store)
+  so your tables hold only keys.
+- You write the store. Expect about 300 lines of queries for the support inbox on SQLAlchemy.
 - Tenant separation is a `scope_id` filter in the customer routes. Operator routes read across
   all scopes. Row-level security is optional: you add the policies and set the tenant in
-  `session`.
+  `store`.
 
 ## Links
 

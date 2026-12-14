@@ -5,6 +5,29 @@ All notable changes to `litestar-feedback`. Format:
 
 ## [Unreleased]
 
+### Breaking
+
+- The package has no tables and no migrations. `SupportPlugin` and `ReplayPlugin` read and write
+  through a store that you implement: `SupportStore` and `ReplayStore`. Your own Alembic keeps
+  your own tables.
+- `SupportAdapter.session` and `ReplayAdapter.session` are now `store`. It opens a unit of work on
+  your store, and the unit commits when the block ends.
+- `Issue`, `IssueEvent`, `IssueAttachment` and the replay records are frozen dataclasses, not
+  SQLAlchemy classes.
+- Removed: `SupportBase`, `ReplayBase`, `SessionOpener`, `support.migration`, `replay.migration`
+  (`create_tables`, `drop_tables`). SQLAlchemy and Alembic are no longer dependencies.
+- `ReplayAdapter.protected_sessions` takes no argument. `retention_days` moved to `ReplayConfig`.
+- `referenced_replay_sessions` takes a `SupportStore`.
+
+If you ran 0.2.2: copy the table code of your migration into the migration file before you
+upgrade, so an old migration no longer imports this package. Your tables do not change.
+
+### Added
+
+- `InMemorySupportStore` and `InMemoryReplayStore`, for tests and examples.
+- `support.testing.CASES` and `RACE_CASES`, and `replay.testing.CASES`: run them against your
+  own store to check the rules the services rely on.
+
 ## [0.2.2] - 2026-11-21
 
 ### Changed

@@ -7,11 +7,12 @@ Guidance for agents working in this repo. Humans: read README.md.
 `litestar-feedback` ships Litestar plugins. Each plugin lives in its own subpackage and never
 imports another plugin:
 
-- `src/litestar_feedback/support/`: `SupportPlugin`, the customer support inbox. Tables `issues`,
-  `issue_events`, `issue_attachments`; routes under `/issues` and `/admin/issues`.
+- `src/litestar_feedback/support/`: `SupportPlugin`, the customer support inbox. Records `Issue`,
+  `IssueEvent`, `IssueAttachment`; routes under `/issues` and `/admin/issues`. The host
+  implements `SupportStore` (`stores.py`) on its own tables.
 - `src/litestar_feedback/replay/`: `ReplayPlugin`, rrweb session replay and click heatmaps.
   `events.py` holds the pure rrweb parsing.
-- `src/litestar_feedback/caller.py`, `_sqltypes.py`: shared by all plugins.
+- `src/litestar_feedback/caller.py`: shared by both plugins.
 
 ## Build
 
@@ -39,7 +40,8 @@ imports another plugin:
 make check
 ```
 
-- The suite runs the shipped contract (`support/contract.py`) against `examples/support_app.py`.
+- The suite runs the shipped contract (`support/contract.py`) against `examples/support_app.py`,
+  and the store cases (`support/testing.py`, `replay/testing.py`) against the in-memory stores.
 - Replay tests run against `examples/replay_app.py`. Plugin jobs (`prune`, `delete_user`) run
   through `client.blocking_portal.call(...)`, on the app's event loop.
 - Rule tests use `FakeClock` from `tests/conftest.py` to move time. Never sleep.
@@ -55,29 +57,31 @@ make check
 
 - ruff, line length 100. pyright strict on `src`, `tests`, `examples`.
 - Frozen dataclasses for data. msgspec structs for HTTP bodies.
-- Plain SQLAlchemy async. No Advanced Alchemy.
+- No SQLAlchemy in `src`. The package ships protocols and in-memory stores, never tables or
+  migrations (Jorge, 2026-12-13). The host writes its own store.
 - Route parameters use explicit markers (`FromPath`, `JSONBody`, `NamedDependency`).
 - Plugins subclass `litestar.plugins.InitPlugin`.
 
 ## Gotchas
 
-- `issue_events.seq` orders a thread. Never order by `created_at`: two events can share it.
+- `IssueEvent.seq` orders a thread. Never order by `created_at`: two events can share it. The
+  store assigns `seq`, so two concurrent appends never share one.
 - Status moves only through `SupportService.set_status` or `comment`.
+- Records are frozen. After a write, read the record again. `SupportService.thread` does.
+- A store method is atomic and the unit of work rolls back on an exception. The service relies
+  on it: `AttachmentRejected` is raised after the issue and event were written.
 - `last_seen_event_id` is compared with the newest event the caller's side can see. Customers
   never see internal notes, so those are skipped for them.
 - Reply mail goes out after the commit: `SupportService` queues notices in `outbox`, and the
-  route calls `SupportRuntime.deliver` after its session block. Never call the mailer inside a
-  session.
+  route calls `SupportRuntime.deliver` after its store block. Never call the mailer inside a
+  unit of work.
 - `updated_at` drives the 14-day timers. An event that is not activity (the kind note) passes
   `touch=False` to `_append`.
 - `scope_id` and `user_id` are text so integer keys fit. Hosts pass `str(id)`.
 - Replay never imports support. Support hands its replay references over through
   `ReplayAdapter.protected_sessions`.
-- Replay deletes chunks and clicks explicitly: SQLite ignores ON DELETE CASCADE by default.
-- SQLAlchemy 2.1 deprecates `Result.tuples()`. Deprecation warnings are errors, so a 500 in a
-  test can be a warning. Use `.all()`.
-- Each `migration.py` writes the tables out by hand. When a model changes, change it too:
-  `test_migration_matches_models` fails otherwise.
+- A change to a `SupportStore` or `ReplayStore` method changes `testing.CASES` too. Hosts run
+  those cases against their own store.
 
 ## Do not
 

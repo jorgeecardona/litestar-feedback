@@ -8,12 +8,12 @@ from litestar import Router
 from litestar.config.app import AppConfig
 from litestar.di import Provide
 from litestar.plugins import InitPlugin
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.replay.adapter import ReplayAdapter, ReplayConfig
 from litestar_feedback.replay.routes import ROUTE_HANDLERS, ReplayRuntime, replay_error_handler
 from litestar_feedback.replay.service import PruneResult, ReplayError, ReplayService
+from litestar_feedback.replay.stores import ReplayStore
 
 
 @dataclass(eq=False)
@@ -44,23 +44,23 @@ class ReplayPlugin(InitPlugin):
         return app_config
 
     async def prune(self, caller: Caller) -> PruneResult:
-        """Delete sessions older than ``adapter.retention_days``, keeping protected ones.
+        """Delete sessions older than ``config.retention_days``, keeping protected ones.
 
-        Run it from a scheduler. ``caller`` is the system identity the session opener needs,
+        Run it from a scheduler. ``caller`` is the system identity the store opener needs,
         usually an operator ``Caller`` so row-level security does not hide other scopes.
         """
-        async with self.adapter.session(caller) as session:
-            return await self._service(session).prune(
-                retention_days=self.adapter.retention_days,
+        async with self.adapter.store(caller) as store:
+            return await self._service(store).prune(
+                retention_days=self.config.retention_days,
                 protected=self.adapter.protected_sessions,
             )
 
     async def delete_user(self, caller: Caller, user_id: str) -> int:
         """Delete a user's sessions, keeping protected ones. Return how many were deleted."""
-        async with self.adapter.session(caller) as session:
-            return await self._service(session).delete_user(
+        async with self.adapter.store(caller) as store:
+            return await self._service(store).delete_user(
                 user_id, protected=self.adapter.protected_sessions
             )
 
-    def _service(self, session: AsyncSession) -> ReplayService:
-        return ReplayRuntime(adapter=self.adapter, config=self.config).service(session)
+    def _service(self, store: ReplayStore) -> ReplayService:
+        return ReplayRuntime(adapter=self.adapter, config=self.config).service(store)

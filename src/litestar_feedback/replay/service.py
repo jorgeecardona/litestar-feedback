@@ -1,24 +1,24 @@
 """Replay rules: ingest with caps, playback from an offset, heatmaps, prune, user deletion.
 
-``ReplayService`` works on one ``AsyncSession`` and never commits.
+``ReplayService`` works on one ``ReplayStore``, inside the unit of work that
+``ReplayAdapter.store`` opened. It never commits.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import msgspec
-from sqlalchemy import delete, func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.replay import events as rr
 from litestar_feedback.replay.adapter import ChunkStore, ProtectedSessions, ReplayConfig
 from litestar_feedback.replay.models import ReplayChunk, ReplayClick, ReplaySession
+from litestar_feedback.replay.stores import ReplayStore
 
 
 class ReplayError(Exception):
@@ -125,9 +125,9 @@ def _ms_to_dt(ms: int) -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class ReplayService:
-    """Reads and writes the replay tables inside one session."""
+    """Reads and writes the replay records through one store."""
 
-    session: AsyncSession
+    store: ReplayStore
     config: ReplayConfig
     chunk_store: ChunkStore | None = None
 
@@ -151,12 +151,7 @@ class ReplayService:
             raise TooLarge(f"a chunk may be at most {self.config.max_chunk_bytes} bytes")
 
         row = await self._session_for(caller, chunk)
-        exists = await self.session.scalar(
-            select(ReplayChunk.id).where(
-                ReplayChunk.session_id == row.id, ReplayChunk.seq == chunk.seq
-            )
-        )
-        if exists is not None:
+        if await self.store.chunk_exists(row.id, chunk.seq):
             return IngestResult(action="exists", event_count=0)
         cap = self.config.max_session_bytes
         if cap > 0 and row.byte_count + len(body) > cap:
@@ -168,8 +163,9 @@ class ReplayService:
             blob_key = f"replay/{row.scope_id}/{row.id}/{chunk.seq}.json"
             await self.chunk_store.put(key=blob_key, data=body)
         now = self.config.clock()
-        self.session.add(
+        await self.store.add_chunk(
             ReplayChunk(
+                id=uuid.uuid4(),
                 session_id=row.id,
                 scope_id=row.scope_id,
                 seq=chunk.seq,
@@ -183,9 +179,10 @@ class ReplayService:
                 created_at=now,
             )
         )
-        for click in facts.clicks:
-            self.session.add(
+        await self.store.add_clicks(
+            [
                 ReplayClick(
+                    id=uuid.uuid4(),
                     session_id=row.id,
                     scope_id=row.scope_id,
                     path=click.path[:500],
@@ -194,22 +191,32 @@ class ReplayService:
                     y_px=click.y_px,
                     at=_ms_to_dt(click.at_ms),
                 )
+                for click in facts.clicks
+            ]
+        )
+        await self.store.update_session(
+            replace(
+                row,
+                active_ms=row.active_ms
+                + rr.active_ms(facts.input_ms, previous_input_ms=row.last_input_ms),
+                last_input_ms=(
+                    max(row.last_input_ms or 0, facts.input_ms[-1])
+                    if facts.input_ms
+                    else row.last_input_ms
+                ),
+                event_count=row.event_count + len(chunk.events),
+                chunk_count=row.chunk_count + 1,
+                byte_count=row.byte_count + len(body),
+                last_event_at=max(row.last_event_at, _ms_to_dt(facts.last_ms)),
+                started_at=min(row.started_at, _ms_to_dt(facts.first_ms)),
+                current_path=facts.end_state.path[:500] if facts.end_state.path else None,
+                viewport_w=facts.end_state.viewport_w,
             )
-        row.active_ms += rr.active_ms(facts.input_ms, previous_input_ms=row.last_input_ms)
-        if facts.input_ms:
-            row.last_input_ms = max(row.last_input_ms or 0, facts.input_ms[-1])
-        row.event_count += len(chunk.events)
-        row.chunk_count += 1
-        row.byte_count += len(body)
-        row.last_event_at = max(row.last_event_at, _ms_to_dt(facts.last_ms))
-        row.started_at = min(row.started_at, _ms_to_dt(facts.first_ms))
-        row.current_path = facts.end_state.path[:500] if facts.end_state.path else None
-        row.viewport_w = facts.end_state.viewport_w
-        await self.session.flush()
+        )
         return IngestResult(action="appended", event_count=len(chunk.events))
 
     async def _session_for(self, caller: Caller, chunk: Chunk) -> ReplaySession:
-        row = await self.session.get(ReplaySession, chunk.session_id, with_for_update=True)
+        row = await self.store.get_session(chunk.session_id, lock=True)
         if row is not None:
             if row.scope_id != caller.scope_id or row.user_id != caller.user_id:
                 raise SessionOwnedElsewhere("this session id belongs to another user")
@@ -234,8 +241,7 @@ class ReplayService:
             last_input_ms=None,
             created_at=now,
         )
-        self.session.add(row)
-        await self.session.flush()
+        await self.store.add_session(row)
         return row
 
     # -- reads ---------------------------------------------------------------------------
@@ -249,13 +255,9 @@ class ReplayService:
         offset: int = 0,
     ) -> list[ReplaySession]:
         """List sessions, newest first, optionally for one scope or user."""
-        query = select(ReplaySession)
-        if scope_id is not None:
-            query = query.where(ReplaySession.scope_id == scope_id)
-        if user_id is not None:
-            query = query.where(ReplaySession.user_id == user_id)
-        query = query.order_by(ReplaySession.started_at.desc()).limit(limit).offset(offset)
-        return list((await self.session.scalars(query)).all())
+        return await self.store.list_sessions(
+            scope_id=scope_id, user_id=user_id, limit=limit, offset=offset
+        )
 
     async def playback(self, session_id: uuid.UUID, *, offset_ms: int | None = None) -> Playback:
         """Return the events to play, starting near ``offset_ms`` after the session start.
@@ -263,27 +265,17 @@ class ReplayService:
         With an offset, loading starts at the last chunk with a full snapshot at or before
         the target, so the player rebuilds the page and seeks to the target.
         """
-        row = await self.session.get(ReplaySession, session_id)
+        row = await self.store.get_session(session_id)
         if row is None:
             raise SessionNotFound(f"replay session {session_id} not found")
-        query = select(ReplayChunk).where(ReplayChunk.session_id == row.id)
         target: int | None = None
+        start_seq: int | None = None
         if offset_ms is not None:
-            first = await self.session.scalar(
-                select(func.min(ReplayChunk.first_ms)).where(ReplayChunk.session_id == row.id)
-            )
+            first = await self.store.first_chunk_ms(row.id)
             if first is not None:
                 target = first + max(0, offset_ms)
-                start_seq = await self.session.scalar(
-                    select(func.max(ReplayChunk.seq)).where(
-                        ReplayChunk.session_id == row.id,
-                        ReplayChunk.snapshot_ms.is_not(None),
-                        ReplayChunk.snapshot_ms <= target,
-                    )
-                )
-                if start_seq is not None:
-                    query = query.where(ReplayChunk.seq >= start_seq)
-        chunks = (await self.session.scalars(query.order_by(ReplayChunk.seq))).all()
+                start_seq = await self.store.last_snapshot_seq(row.id, at_or_before_ms=target)
+        chunks = await self.store.list_chunks(row.id, from_seq=start_seq)
         events: list[dict[str, Any]] = []
         for chunk in chunks:
             events.extend(await self._events_of(chunk))
@@ -301,29 +293,23 @@ class ReplayService:
 
     async def heatmap_pages(self, *, scope_id: str | None = None) -> list[HeatmapPage]:
         """List page paths and buckets that have clicks, most clicked first."""
-        count = func.count(ReplayClick.id)
-        query = select(ReplayClick.path, ReplayClick.viewport_bucket, count).group_by(
-            ReplayClick.path, ReplayClick.viewport_bucket
-        )
-        if scope_id is not None:
-            query = query.where(ReplayClick.scope_id == scope_id)
-        rows = await self.session.execute(query.order_by(count.desc()).limit(500))
-        return [HeatmapPage(path=p, viewport_bucket=b, clicks=n) for p, b, n in rows.all()]
+        pages = await self.store.click_pages(scope_id=scope_id, limit=500)
+        return [
+            HeatmapPage(path=p.path, viewport_bucket=p.viewport_bucket, clicks=p.clicks)
+            for p in pages
+        ]
 
     async def heatmap(
         self, *, path: str, viewport_bucket: int, scope_id: str | None = None
     ) -> Heatmap:
         """Aggregate clicks on one path and bucket into the grid."""
         columns, row_px = self.config.heatmap_columns, self.config.heatmap_row_px
-        query = select(ReplayClick.x_ratio, ReplayClick.y_px).where(
-            ReplayClick.path == path, ReplayClick.viewport_bucket == viewport_bucket
-        )
-        if scope_id is not None:
-            query = query.where(ReplayClick.scope_id == scope_id)
         counts: dict[tuple[int, int], int] = {}
         total = 0
-        for x_ratio, y_px in (await self.session.execute(query)).all():
-            cell = (min(columns - 1, int(x_ratio * columns)), y_px // row_px)
+        for click in await self.store.list_clicks(
+            path=path, viewport_bucket=viewport_bucket, scope_id=scope_id
+        ):
+            cell = (min(columns - 1, int(click.x_ratio * columns)), click.y_px // row_px)
             counts[cell] = counts.get(cell, 0) + 1
             total += 1
         cells = [HeatmapCell(column=c, row=r, clicks=n) for (c, r), n in sorted(counts.items())]
@@ -340,10 +326,7 @@ class ReplayService:
 
     async def delete_session(self, session_id: uuid.UUID) -> bool:
         """Delete one session with its chunks, blobs and clicks. Return False when missing."""
-        found = await self.session.scalar(
-            select(ReplaySession.id).where(ReplaySession.id == session_id)
-        )
-        if found is None:
+        if await self.store.get_session(session_id) is None:
             return False
         await self._delete([session_id])
         return True
@@ -358,37 +341,23 @@ class ReplayService:
         if retention_days <= 0:
             return PruneResult(candidates=0, deleted=0, protected=0)
         cutoff = self.config.clock() - timedelta(days=retention_days)
-        old = set(
-            (
-                await self.session.scalars(
-                    select(ReplaySession.id).where(ReplaySession.last_event_at < cutoff)
-                )
-            ).all()
-        )
-        keep = (await protected(self.session)) & old if protected and old else set[uuid.UUID]()
+        old = await self.store.session_ids_before(cutoff)
+        keep = (await protected()) & old if protected and old else set[uuid.UUID]()
         doomed = sorted(old - keep)
         await self._delete(doomed)
         return PruneResult(candidates=len(old), deleted=len(doomed), protected=len(keep))
 
     async def delete_user(self, user_id: str, *, protected: ProtectedSessions | None = None) -> int:
-        """Delete a user's sessions. Protected ones stay with ``user_id`` set to NULL.
+        """Delete a user's sessions. Protected ones stay with ``user_id`` set to None.
 
         Return how many were deleted. Call it when the product deletes the user.
         """
-        ids = set(
-            (
-                await self.session.scalars(
-                    select(ReplaySession.id).where(ReplaySession.user_id == user_id)
-                )
-            ).all()
-        )
-        keep = (await protected(self.session)) & ids if protected and ids else set[uuid.UUID]()
+        ids = await self.store.session_ids_of_user(user_id)
+        keep = (await protected()) & ids if protected and ids else set[uuid.UUID]()
         doomed = sorted(ids - keep)
         await self._delete(doomed)
         if keep:
-            await self.session.execute(
-                update(ReplaySession).where(ReplaySession.id.in_(keep)).values(user_id=None)
-            )
+            await self.store.unlink_sessions(sorted(keep))
         return len(doomed)
 
     async def _delete(self, session_ids: Sequence[uuid.UUID]) -> None:
@@ -397,15 +366,6 @@ class ReplayService:
 
     async def _delete_batch(self, session_ids: Sequence[uuid.UUID]) -> None:
         if self.chunk_store is not None:
-            keys = await self.session.scalars(
-                select(ReplayChunk.blob_key).where(
-                    ReplayChunk.session_id.in_(session_ids), ReplayChunk.blob_key.is_not(None)
-                )
-            )
-            for key in keys:
-                if key is not None:
-                    await self.chunk_store.delete(key=key)
-        # Explicit deletes: SQLite ignores ON DELETE CASCADE unless foreign keys are turned on.
-        for model in (ReplayClick, ReplayChunk):
-            await self.session.execute(delete(model).where(model.session_id.in_(session_ids)))
-        await self.session.execute(delete(ReplaySession).where(ReplaySession.id.in_(session_ids)))
+            for key in await self.store.blob_keys(session_ids):
+                await self.chunk_store.delete(key=key)
+        await self.store.delete_sessions(session_ids)

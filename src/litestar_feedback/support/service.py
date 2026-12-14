@@ -1,7 +1,7 @@
 """Support inbox rules: the state machine, timers, rate limit, attachments.
 
-``SupportService`` works on one ``AsyncSession`` and never commits. The caller's transaction
-(``SupportAdapter.session``) commits or rolls back.
+``SupportService`` works on one ``SupportStore``, inside the unit of work that
+``SupportAdapter.store`` opened. It never commits. The unit of work commits or rolls back.
 """
 
 from __future__ import annotations
@@ -9,12 +9,9 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
-
-from sqlalchemy import ColumnElement, and_, delete, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.support.adapter import (
@@ -32,6 +29,7 @@ from litestar_feedback.support.models import (
     IssueStatus,
     Side,
 )
+from litestar_feedback.support.stores import NewEvent, SupportStore
 
 logger = logging.getLogger(__name__)
 
@@ -158,13 +156,13 @@ class Delivery:
 
 @dataclass(frozen=True, slots=True)
 class SupportService:
-    """Reads and writes the support tables inside one session.
+    """Reads and writes the support records through one store.
 
     Reply mail is never sent from here. ``outbox`` collects the notices, and the caller sends
     them with ``deliver`` after the transaction commits, so a rolled back reply sends no mail.
     """
 
-    session: AsyncSession
+    store: SupportStore
     config: SupportConfig
     storage: AttachmentStore | None = None
     mailer: Mailer | None = None
@@ -181,29 +179,29 @@ class SupportService:
         ``scope_id=None`` means any scope (operators). Another scope's issue raises
         ``IssueNotFound``, the same as a missing one, so ids do not leak across scopes.
         """
-        issue = await self.session.get(Issue, issue_id, with_for_update=False)
+        issue = await self.store.get_issue(issue_id)
         if issue is None or (scope_id is not None and issue.scope_id != scope_id):
             raise IssueNotFound(f"issue {issue_id} not found")
-        await self.apply_timer(issue)
+        if await self.apply_timer(issue):
+            return await self._reload(issue.id)
+        return issue
+
+    async def _reload(self, issue_id: uuid.UUID) -> Issue:
+        issue = await self.store.get_issue(issue_id)
+        if issue is None:
+            raise IssueNotFound(f"issue {issue_id} not found")
         return issue
 
     async def thread(self, issue: Issue, *, include_internal: bool) -> Thread:
-        """Return the issue's events (internal ones only when asked) and their attachments."""
-        query = select(IssueEvent).where(IssueEvent.issue_id == issue.id)
-        if not include_internal:
-            query = query.where(IssueEvent.internal.is_(False))
-        events = list((await self.session.scalars(query.order_by(IssueEvent.seq))).all())
+        """Return the issue as it is now, its events (internal ones only when asked) and attachments."""
+        current = await self._reload(issue.id)
+        events = await self.store.list_events(issue.id, include_internal=include_internal)
         attachments: dict[uuid.UUID, list[IssueAttachment]] = {}
         if events:
-            rows = await self.session.scalars(
-                select(IssueAttachment)
-                .where(IssueAttachment.event_id.in_([e.id for e in events]))
-                .order_by(IssueAttachment.created_at)
-            )
-            for row in rows:
-                assert row.event_id is not None
-                attachments.setdefault(row.event_id, []).append(row)
-        return Thread(issue=issue, events=events, attachments=attachments)
+            for row in await self.store.list_attachments([e.id for e in events]):
+                if row.event_id is not None:
+                    attachments.setdefault(row.event_id, []).append(row)
+        return Thread(issue=current, events=events, attachments=attachments)
 
     async def list_issues(
         self,
@@ -215,35 +213,14 @@ class SupportService:
     ) -> list[IssueSummary]:
         """List issues newest first. ``scope_id=None`` lists every scope (operators)."""
         await self.sweep_timers(scope_id=scope_id)
-        query = select(Issue)
-        if scope_id is not None:
-            query = query.where(Issue.scope_id == scope_id)
-        if status is not None:
-            query = query.where(Issue.status == status.value)
-        query = query.order_by(Issue.updated_at.desc(), Issue.id).limit(limit).offset(offset)
-        issues = list((await self.session.scalars(query)).all())
-        unread = await self._unread([i.id for i in issues])
+        issues = await self.store.list_issues(
+            scope_id=scope_id,
+            status=status.value if status is not None else None,
+            limit=limit,
+            offset=offset,
+        )
+        unread = await self.store.unread_issue_ids([i.id for i in issues])
         return [IssueSummary(issue=i, has_unread_reply=i.id in unread) for i in issues]
-
-    async def _unread(self, issue_ids: list[uuid.UUID]) -> set[uuid.UUID]:
-        """Return the ids whose newest public event is the operator's."""
-        if not issue_ids:
-            return set()
-        newest = (
-            select(IssueEvent.issue_id, func.max(IssueEvent.seq).label("seq"))
-            .where(IssueEvent.issue_id.in_(issue_ids), IssueEvent.internal.is_(False))
-            .group_by(IssueEvent.issue_id)
-            .subquery()
-        )
-        rows = await self.session.execute(
-            select(IssueEvent.issue_id)
-            .join(
-                newest,
-                and_(IssueEvent.issue_id == newest.c.issue_id, IssueEvent.seq == newest.c.seq),
-            )
-            .where(IssueEvent.author_side == Side.OPERATOR.value)
-        )
-        return set(rows.scalars().all())
 
     # -- writes --------------------------------------------------------------------------
 
@@ -252,15 +229,10 @@ class SupportService:
 
         A ``dedupe_key`` that matches a live (not closed) issue in the same scope returns that
         issue with ``created=False`` and writes nothing.
-
         """
         if new.dedupe_key is not None:
-            existing = await self.session.scalar(
-                select(Issue).where(
-                    Issue.scope_id == caller.scope_id,
-                    Issue.dedupe_key == new.dedupe_key,
-                    Issue.status != IssueStatus.CLOSED.value,
-                )
+            existing = await self.store.find_live_issue(
+                scope_id=caller.scope_id, dedupe_key=new.dedupe_key
             )
             if existing is not None:
                 return existing, False
@@ -280,15 +252,15 @@ class SupportService:
             created_at=now,
             updated_at=now,
         )
-        self.session.add(issue)
+        await self.store.add_issue(issue)
         event = await self._append(
-            issue,
+            issue.id,
             side=Side.CUSTOMER,
             event_type=EventType.OPENED,
             actor=caller.actor,
             body=new.body,
         )
-        await self._bind(caller, issue, event, new.attachment_ids)
+        await self._bind(caller, issue.id, event, new.attachment_ids)
         return issue, True
 
     async def import_issue(
@@ -323,9 +295,9 @@ class SupportService:
             created_at=created_at,
             updated_at=created_at,
         )
-        self.session.add(issue)
+        await self.store.add_issue(issue)
         await self._append(
-            issue,
+            issue.id,
             side=Side.CUSTOMER,
             event_type=EventType.OPENED,
             actor=actor,
@@ -362,7 +334,7 @@ class SupportService:
         if side is Side.CUSTOMER:
             await self._check_rate_limit(caller)
         event = await self._append(
-            issue,
+            issue.id,
             side=side,
             event_type=EventType.COMMENT,
             actor=caller.actor,
@@ -370,13 +342,13 @@ class SupportService:
             internal=internal,
             skipped="internal" if internal else None,
         )
-        await self._bind(caller, issue, event, attachment_ids)
+        await self._bind(caller, issue.id, event, attachment_ids)
         if not internal:
             target = IssueStatus.OPEN if side is Side.CUSTOMER else IssueStatus.WAITING_CUSTOMER
             if target is not _status(issue) and target in ALLOWED_TRANSITIONS[_status(issue)]:
-                await self._move(issue, target, actor=caller.actor, side=side)
+                await self._move(issue.id, target, actor=caller.actor, side=side)
         if side is Side.OPERATOR and not internal:
-            await self._notify(issue, event)
+            event = await self._notify(issue, event)
         return event
 
     async def _follow_up(
@@ -402,20 +374,18 @@ class SupportService:
             created_at=now,
             updated_at=now,
         )
-        self.session.add(issue)
+        await self.store.add_issue(issue)
         event = await self._append(
-            issue, side=Side.CUSTOMER, event_type=EventType.OPENED, actor=caller.actor, body=body
+            issue.id, side=Side.CUSTOMER, event_type=EventType.OPENED, actor=caller.actor, body=body
         )
-        await self._bind(caller, issue, event, attachment_ids)
+        await self._bind(caller, issue.id, event, attachment_ids)
         return event
 
     async def record(self, deliveries: Iterable[Delivery]) -> None:
         """Write the mailer outcomes of ``deliver`` onto their events."""
         for d in deliveries:
-            await self.session.execute(
-                update(IssueEvent)
-                .where(IssueEvent.id == d.event_id)
-                .values(notified_at=d.notified_at, notify_skipped_reason=d.skipped)
+            await self.store.set_notification(
+                d.event_id, notified_at=d.notified_at, skipped_reason=d.skipped
             )
 
     async def resolve_as_customer(
@@ -449,11 +419,8 @@ class SupportService:
         customer never sees internal notes, so they do not make a customer's view stale.
         """
         if last_seen_event_id is not None:
-            newest_query = select(IssueEvent.id).where(IssueEvent.issue_id == issue.id)
-            if side is Side.CUSTOMER:
-                newest_query = newest_query.where(IssueEvent.internal.is_(False))
-            newest = await self.session.scalar(
-                newest_query.order_by(IssueEvent.seq.desc()).limit(1)
+            newest = await self.store.newest_event_id(
+                issue.id, include_internal=side is not Side.CUSTOMER
             )
             if newest != last_seen_event_id:
                 raise StaleThread("the thread moved since you last read it")
@@ -461,7 +428,7 @@ class SupportService:
             raise TransitionError(f"cannot move an issue from {issue.status} to {to.value}")
         if reason:
             await self._append(
-                issue,
+                issue.id,
                 side=side,
                 event_type=EventType.COMMENT,
                 actor=actor,
@@ -469,7 +436,7 @@ class SupportService:
                 internal=True,
                 skipped="internal",
             )
-        await self._move(issue, to, actor=actor, side=side)
+        await self._move(issue.id, to, actor=actor, side=side)
 
     async def set_kind(self, issue: Issue, kind: IssueKind | None, *, actor: str) -> None:
         """Set the issue's ``kind`` after triage, and record the change as an internal note.
@@ -481,7 +448,7 @@ class SupportService:
         if new == issue.kind:
             return
         await self._append(
-            issue,
+            issue.id,
             side=Side.OPERATOR,
             event_type=EventType.COMMENT,
             actor=actor,
@@ -490,28 +457,13 @@ class SupportService:
             skipped="internal",
             touch=False,
         )
-        issue.kind = new
-        await self.session.flush()
+        await self.store.set_kind(issue.id, new)
 
     async def set_register_ref(self, issue: Issue, register_ref: str | None) -> None:
         """Record the register entry the bridge filed for this issue."""
-        issue.register_ref = register_ref
-        await self.session.flush()
+        await self.store.set_register_ref(issue.id, register_ref)
 
     # -- timers --------------------------------------------------------------------------
-
-    def _due(self) -> ColumnElement[bool]:
-        now = self._now()
-        return or_(
-            and_(
-                Issue.status == IssueStatus.WAITING_CUSTOMER.value,
-                Issue.updated_at <= now - self.config.waiting_to_resolved,
-            ),
-            and_(
-                Issue.status == IssueStatus.RESOLVED.value,
-                Issue.updated_at <= now - self.config.resolved_to_closed,
-            ),
-        )
 
     async def apply_timer(self, issue: Issue) -> bool:
         """Apply the 14-day timers to one issue. Return True when it moved.
@@ -533,7 +485,7 @@ class SupportService:
             target = IssueStatus.CLOSED
         else:
             return False
-        await self._move(issue, target, actor=self.config.system_actor, side=Side.OPERATOR)
+        await self._move(issue.id, target, actor=self.config.system_actor, side=Side.OPERATOR)
         return True
 
     async def sweep_timers(self, *, scope_id: str | None = None) -> int:
@@ -541,11 +493,14 @@ class SupportService:
 
         The list routes call this. A host with a scheduler can also call it on a schedule.
         """
-        query = select(Issue).where(self._due())
-        if scope_id is not None:
-            query = query.where(Issue.scope_id == scope_id)
+        now = self._now()
+        due = await self.store.due_issues(
+            scope_id=scope_id,
+            waiting_before=now - self.config.waiting_to_resolved,
+            resolved_before=now - self.config.resolved_to_closed,
+        )
         moved = 0
-        for issue in (await self.session.scalars(query)).all():
+        for issue in due:
             moved += int(await self.apply_timer(issue))
         return moved
 
@@ -575,8 +530,7 @@ class SupportService:
             size_bytes=len(data),
             created_at=self._now(),
         )
-        self.session.add(row)
-        await self.session.flush()
+        await self.store.add_attachment(row)
         return row
 
     async def view_url(self, attachment: IssueAttachment) -> str | None:
@@ -587,32 +541,19 @@ class SupportService:
 
     async def reap_staged(self) -> int:
         """Delete uploads that no event claimed within ``staged_ttl``. Return the count."""
-        cutoff = self._now() - self.config.staged_ttl
-        rows = (
-            await self.session.scalars(
-                select(IssueAttachment).where(
-                    IssueAttachment.event_id.is_(None), IssueAttachment.created_at < cutoff
-                )
-            )
-        ).all()
+        rows = await self.store.list_staged(before=self._now() - self.config.staged_ttl)
         await self._delete_attachments(rows)
         return len(rows)
 
     async def forget_user(self, user_id: str) -> int:
         """Delete a user's screenshots and unlink their issues. Return the attachments deleted.
 
-        Issues and events stay for the operator, with ``user_id`` set to NULL. Call it when the
+        Issues and events stay for the operator, with ``user_id`` set to None. Call it when the
         product deletes the user. (ISSUES-STANDARD: screenshots follow account deletion.)
         """
-        rows = (
-            await self.session.scalars(
-                select(IssueAttachment).where(IssueAttachment.user_id == user_id)
-            )
-        ).all()
+        rows = await self.store.list_user_attachments(user_id)
         await self._delete_attachments(rows)
-        await self.session.execute(
-            update(Issue).where(Issue.user_id == user_id).values(user_id=None)
-        )
+        await self.store.unlink_user(user_id)
         return len(rows)
 
     async def _delete_attachments(self, rows: Sequence[IssueAttachment]) -> None:
@@ -621,15 +562,13 @@ class SupportService:
         if self.storage is not None:
             for row in rows:
                 await self.storage.delete(key=row.object_key)
-        await self.session.execute(
-            delete(IssueAttachment).where(IssueAttachment.id.in_([r.id for r in rows]))
-        )
+        await self.store.delete_attachments([r.id for r in rows])
 
     # -- internals -----------------------------------------------------------------------
 
     async def _append(
         self,
-        issue: Issue,
+        issue_id: uuid.UUID,
         *,
         side: Side,
         event_type: EventType,
@@ -641,101 +580,75 @@ class SupportService:
         touch: bool = True,
     ) -> IssueEvent:
         """Write the next event of the issue. ``touch=False`` leaves ``updated_at`` alone."""
-        await self.session.flush()
-        last = await self.session.scalar(
-            select(func.max(IssueEvent.seq)).where(IssueEvent.issue_id == issue.id)
+        return await self.store.append_event(
+            NewEvent(
+                id=uuid.uuid4(),
+                issue_id=issue_id,
+                author_side=side.value,
+                event_type=event_type.value,
+                actor=actor,
+                body=body,
+                internal=internal,
+                notify_skipped_reason=skipped,
+                created_at=at if at is not None else self._now(),
+                touch=touch,
+            )
         )
-        now = at if at is not None else self._now()
-        event = IssueEvent(
-            id=uuid.uuid4(),
-            issue_id=issue.id,
-            seq=(last or 0) + 1,
-            author_side=side.value,
-            event_type=event_type.value,
-            actor=actor,
-            body=body,
-            internal=internal,
-            notify_skipped_reason=skipped,
-            created_at=now,
-        )
-        self.session.add(event)
-        if touch:
-            issue.updated_at = now
-        await self.session.flush()
-        return event
 
-    async def _move(self, issue: Issue, to: IssueStatus, *, actor: str, side: Side) -> None:
+    async def _move(self, issue_id: uuid.UUID, to: IssueStatus, *, actor: str, side: Side) -> None:
         await self._append(
-            issue,
+            issue_id,
             side=side,
             event_type=EventType.STATUS_CHANGE,
             actor=actor,
             body=to.value,
             skipped="status_change",
         )
-        issue.status = to.value
-        await self.session.flush()
+        await self.store.set_status(issue_id, to.value)
 
     async def _bind(
-        self, caller: Caller, issue: Issue, event: IssueEvent, ids: Iterable[uuid.UUID]
+        self, caller: Caller, issue_id: uuid.UUID, event: IssueEvent, ids: Iterable[uuid.UUID]
     ) -> None:
-        wanted = set(ids)
+        wanted = list(set(ids))
         if not wanted:
             return
-        rows = (
-            await self.session.scalars(
-                select(IssueAttachment).where(
-                    IssueAttachment.id.in_(wanted),
-                    IssueAttachment.scope_id == caller.scope_id,
-                    IssueAttachment.user_id == caller.user_id
-                    if caller.user_id is not None
-                    else IssueAttachment.user_id.is_(None),
-                    IssueAttachment.event_id.is_(None),
-                )
-            )
-        ).all()
-        if {r.id for r in rows} != wanted:
+        claimed = await self.store.claim_attachments(
+            wanted,
+            scope_id=caller.scope_id,
+            user_id=caller.user_id,
+            issue_id=issue_id,
+            event_id=event.id,
+        )
+        if claimed != len(wanted):
             raise AttachmentRejected("unknown or already used attachment id")
-        for row in rows:
-            row.event_id = event.id
-            row.issue_id = issue.id
-        await self.session.flush()
 
     async def _check_rate_limit(self, caller: Caller) -> None:
         if caller.is_operator or self.config.rate_limit_count <= 0:
             return
-        since = self._now() - self.config.rate_limit_window
-        recent = await self.session.scalars(
-            select(IssueEvent.created_at)
-            .where(
-                IssueEvent.actor == caller.actor,
-                IssueEvent.author_side == Side.CUSTOMER.value,
-                IssueEvent.event_type.in_([EventType.OPENED.value, EventType.COMMENT.value]),
-                IssueEvent.notify_skipped_reason.is_distinct_from("seeded"),
-                IssueEvent.created_at > since,
-            )
-            .order_by(IssueEvent.created_at)
+        times = await self.store.customer_message_times(
+            actor=caller.actor, since=self._now() - self.config.rate_limit_window
         )
-        times = list(recent.all())
         if len(times) >= self.config.rate_limit_count:
             oldest = times[len(times) - self.config.rate_limit_count]
             raise RateLimited(retry_after=oldest + self.config.rate_limit_window - self._now())
 
-    async def _notify(self, issue: Issue, event: IssueEvent) -> None:
-        if self.mailer is None:
-            event.notify_skipped_reason = "no_mailer"
-            return
-        event.notify_skipped_reason = "pending"
-        notice = ReplyNotice(
-            issue_id=issue.id,
-            event_id=event.id,
-            scope_id=issue.scope_id,
-            user_id=issue.user_id,
-            issue_title=issue.title,
-            reply_body=event.body or "",
-            operator=event.actor,
-        )
-        self.outbox.append(notice)
+    async def _notify(self, issue: Issue, event: IssueEvent) -> IssueEvent:
+        """Mark the event pending (and queue its notice), or ``no_mailer``. Return the event."""
+        reason = "no_mailer" if self.mailer is None else "pending"
+        await self.store.set_notification(event.id, notified_at=None, skipped_reason=reason)
+        if self.mailer is not None:
+            self.outbox.append(
+                ReplyNotice(
+                    issue_id=issue.id,
+                    event_id=event.id,
+                    scope_id=issue.scope_id,
+                    user_id=issue.user_id,
+                    issue_title=issue.title,
+                    reply_body=event.body or "",
+                    operator=event.actor,
+                )
+            )
+        return replace(event, notify_skipped_reason=reason)
 
 
 async def deliver(
@@ -770,20 +683,15 @@ def _title_from(body: str) -> str:
     return first[:200]
 
 
-async def referenced_replay_sessions(session: AsyncSession) -> set[uuid.UUID]:
+async def referenced_replay_sessions(store: SupportStore) -> set[uuid.UUID]:
     """Return the replay session ids that live issues point to.
 
     Pass this to ``ReplayAdapter.protected_sessions`` so the replay prune keeps them. Closed
     issues do not protect their replay. Values that are not UUIDs are skipped, not fatal.
     """
-    rows = await session.scalars(
-        select(Issue.context).where(
-            Issue.status != IssueStatus.CLOSED.value, Issue.context.is_not(None)
-        )
-    )
     found: set[uuid.UUID] = set()
-    for context in rows:
-        raw = context.get("replay_session_id") if context else None
+    for context in await store.live_issue_contexts():
+        raw = context.get("replay_session_id")
         if isinstance(raw, str):
             try:
                 found.add(uuid.UUID(raw))

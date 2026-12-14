@@ -9,9 +9,9 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from litestar import Request
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from litestar_feedback.caller import Caller, CallerResolver, SessionOpener
+from litestar_feedback.caller import Caller, CallerResolver
+from litestar_feedback.replay.stores import ReplayStoreOpener
 
 
 class ChunkStore(Protocol):
@@ -33,11 +33,12 @@ class ChunkStore(Protocol):
 ConsentCheck = Callable[[Caller, Request[Any, Any, Any]], Awaitable[bool]]
 """Return True when this caller agreed to be recorded."""
 
-ProtectedSessions = Callable[[AsyncSession], Awaitable[set[uuid.UUID]]]
+ProtectedSessions = Callable[[], Awaitable[set[uuid.UUID]]]
 """Return replay session ids that prune and user deletion must keep.
 
-Pass ``litestar_feedback.support.referenced_replay_sessions`` to keep sessions that live
-support issues point to.
+Replay does not know the support store, so the host closes over its own. To keep the sessions
+that live support issues point to, write a function that opens a support unit of work and returns
+``await litestar_feedback.support.referenced_replay_sessions(support_store)``.
 """
 
 
@@ -47,18 +48,17 @@ class ReplayAdapter:
 
     Attributes:
         caller: Maps a request to a ``Caller``. Operators can play back and see heatmaps.
-        session: Opens a transaction for that caller. Set row-level security here.
-        chunk_store: Blob store for chunk bodies. None stores them in ``replay_chunks.events``.
-        retention_days: ``prune`` deletes sessions whose last event is older. 0 keeps all.
+        store: Opens a unit of work on your ``ReplayStore`` for that caller. Set
+            row-level security here.
+        chunk_store: Blob store for chunk bodies. None keeps them in the ``ReplayStore``.
         consent: Called before every ingest. False answers 403 and stores nothing. None
             means the host checks consent before it starts the recorder.
         protected_sessions: Session ids that prune and user deletion keep.
     """
 
     caller: CallerResolver
-    session: SessionOpener
+    store: ReplayStoreOpener
     chunk_store: ChunkStore | None = None
-    retention_days: int = 30
     consent: ConsentCheck | None = None
     protected_sessions: ProtectedSessions | None = None
 
@@ -73,6 +73,7 @@ class ReplayConfig:
 
     Attributes:
         path: Prefix for every route, for example ``"/v1"``.
+        retention_days: ``prune`` deletes sessions whose last event is older. 0 keeps all.
         max_chunk_bytes: Largest accepted chunk, as JSON bytes. Bigger is 413.
         max_session_bytes: Total JSON bytes one session may store. A chunk that would pass it
             is 413. 0 turns the cap off.
@@ -86,6 +87,7 @@ class ReplayConfig:
     """
 
     path: str = "/"
+    retention_days: int = 30
     max_chunk_bytes: int = 1024 * 1024
     max_session_bytes: int = 20 * 1024 * 1024
     max_chunk_events: int = 5_000

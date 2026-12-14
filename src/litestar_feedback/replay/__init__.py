@@ -3,7 +3,7 @@
 The browser recorder is not part of this package. See the README for the ingest API.
 """
 
-from litestar_feedback.caller import Caller, CallerResolver, SessionOpener
+from litestar_feedback.caller import Caller, CallerResolver
 from litestar_feedback.replay.adapter import (
     ChunkStore,
     ConsentCheck,
@@ -11,7 +11,7 @@ from litestar_feedback.replay.adapter import (
     ReplayAdapter,
     ReplayConfig,
 )
-from litestar_feedback.replay.models import ReplayBase, ReplayChunk, ReplayClick, ReplaySession
+from litestar_feedback.replay.models import PageClicks, ReplayChunk, ReplayClick, ReplaySession
 from litestar_feedback.replay.plugin import ReplayPlugin
 from litestar_feedback.replay.service import (
     Heatmap,
@@ -21,25 +21,34 @@ from litestar_feedback.replay.service import (
     PruneResult,
     ReplayService,
 )
+from litestar_feedback.replay.stores import (
+    DuplicateChunk,
+    InMemoryReplayStore,
+    ReplayStore,
+    ReplayStoreOpener,
+)
 
 __all__ = [
     "Caller",
     "CallerResolver",
     "ChunkStore",
     "ConsentCheck",
+    "DuplicateChunk",
     "Heatmap",
     "HeatmapCell",
     "HeatmapPage",
+    "InMemoryReplayStore",
+    "PageClicks",
     "Playback",
     "ProtectedSessions",
     "PruneResult",
     "ReplayAdapter",
-    "ReplayBase",
     "ReplayChunk",
     "ReplayClick",
     "ReplayConfig",
     "ReplayPlugin",
     "ReplayService",
     "ReplaySession",
-    "SessionOpener",
+    "ReplayStore",
+    "ReplayStoreOpener",
 ]

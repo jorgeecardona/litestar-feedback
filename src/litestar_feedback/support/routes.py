@@ -22,7 +22,6 @@ from litestar.status_codes import (
     HTTP_429_TOO_MANY_REQUESTS,
     HTTP_503_SERVICE_UNAVAILABLE,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from litestar_feedback.caller import Caller
 from litestar_feedback.support.adapter import SupportAdapter, SupportConfig
@@ -53,6 +52,7 @@ from litestar_feedback.support.service import (
     TransitionError,
     deliver,
 )
+from litestar_feedback.support.stores import SupportStore
 
 audit = logging.getLogger("litestar_feedback.support.audit")
 logger = logging.getLogger(__name__)
@@ -70,10 +70,10 @@ class SupportRuntime:
     adapter: SupportAdapter
     config: SupportConfig
 
-    def service(self, session: AsyncSession) -> SupportService:
-        """Return a ``SupportService`` bound to ``session``."""
+    def service(self, store: SupportStore) -> SupportService:
+        """Return a ``SupportService`` bound to ``store``."""
         return SupportService(
-            session=session,
+            store=store,
             config=self.config,
             storage=self.adapter.storage,
             mailer=self.adapter.mailer,
@@ -96,8 +96,8 @@ class SupportRuntime:
             return
         deliveries = await deliver(self.adapter.mailer, svc.outbox, self.config)
         try:
-            async with self.adapter.session(caller) as session:
-                await self.service(session).record(deliveries)
+            async with self.adapter.store(caller) as store:
+                await self.service(store).record(deliveries)
         except Exception:
             logger.exception("could not record mail outcomes for %d events", len(deliveries))
 
@@ -143,7 +143,7 @@ async def _event_out(
 
 def _issue_out(summary: IssueSummary, events: list[EventOut], *, operator: bool) -> IssueOut:
     issue = summary.issue
-    context = issue.context
+    context = dict(issue.context) if issue.context is not None else None
     if context is not None and not operator:
         context = {k: v for k, v in context.items() if k not in REPLAY_CONTEXT_KEYS}
     return IssueOut(
@@ -185,8 +185,8 @@ async def create_issue(
     """Open an issue. A ``dedupe_key`` that matches a live issue returns it with 200."""
     rt = feedback_support
     caller = await rt.adapter.caller(request)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue, created = await svc.open_issue(
             caller,
             NewIssue(
@@ -216,8 +216,8 @@ async def list_issues(
     """List the caller's scope's issues, newest first."""
     rt = feedback_support
     caller = await rt.adapter.caller(request)
-    async with rt.adapter.session(caller) as session:
-        rows = await rt.service(session).list_issues(
+    async with rt.adapter.store(caller) as store:
+        rows = await rt.service(store).list_issues(
             scope_id=caller.scope_id, status=status, limit=rt.page(limit), offset=offset
         )
         return [_issue_out(r, [], operator=False) for r in rows]
@@ -228,8 +228,8 @@ async def get_issue(request: AnyRequest, issue_id: IssueId, feedback_support: Ru
     """Return one issue with its public events."""
     rt = feedback_support
     caller = await rt.adapter.caller(request)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=caller.scope_id)
         return await _thread_out(
             svc, await svc.thread(issue, include_internal=False), operator=False
@@ -249,8 +249,8 @@ async def comment_as_customer(
     """
     rt = feedback_support
     caller = await rt.adapter.caller(request)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=caller.scope_id)
         event = await svc.comment(
             issue,
@@ -277,8 +277,8 @@ async def resolve_issue(
     """Customer marks the issue resolved. 409 when the thread moved since ``last_seen_event_id``."""
     rt = feedback_support
     caller = await rt.adapter.caller(request)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=caller.scope_id)
         await svc.resolve_as_customer(issue, caller, last_seen_event_id=data.last_seen_event_id)
         return await _thread_out(
@@ -296,8 +296,8 @@ async def upload_attachment(
     rt = feedback_support
     caller = await rt.adapter.caller(request)
     raw = await data.read()
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         row = await svc.upload(caller, data=raw, mime_type=data.content_type)
         return await _attachment_out(svc, row)
 
@@ -317,8 +317,8 @@ async def admin_list_issues(
     rt = feedback_support
     caller = await rt.operator(request)
     audit.info("%s listed issues", caller.actor)
-    async with rt.adapter.session(caller) as session:
-        rows = await rt.service(session).list_issues(
+    async with rt.adapter.store(caller) as store:
+        rows = await rt.service(store).list_issues(
             scope_id=None, status=status, limit=rt.page(limit), offset=offset
         )
         return [_issue_out(r, [], operator=True) for r in rows]
@@ -332,8 +332,8 @@ async def admin_get_issue(
     rt = feedback_support
     caller = await rt.operator(request)
     audit.info("%s viewed issue %s", caller.actor, issue_id)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=None)
         return await _thread_out(svc, await svc.thread(issue, include_internal=True), operator=True)
 
@@ -349,8 +349,8 @@ async def comment_as_operator(
     rt = feedback_support
     caller = await rt.operator(request)
     audit.info("%s commented on issue %s internal=%s", caller.actor, issue_id, data.internal)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=None)
         event = await svc.comment(
             issue,
@@ -364,7 +364,7 @@ async def comment_as_operator(
         out = await _event_out(
             svc, event, list(thread.attachments.get(event.id, ())), operator=True
         )
-    # The session block above committed. Mail only now, so a failed commit sends nothing.
+    # The store block above committed. Mail only now, so a failed commit sends nothing.
     await rt.deliver(caller, svc)
     return out
 
@@ -380,8 +380,8 @@ async def set_status(
     rt = feedback_support
     caller = await rt.operator(request)
     audit.info("%s set issue %s to %s", caller.actor, issue_id, data.to.value)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=None)
         await svc.set_status(
             issue,
@@ -406,8 +406,8 @@ async def set_kind(
     caller = await rt.operator(request)
     kind = data.kind.value if data.kind is not None else None
     audit.info("%s set issue %s kind to %s", caller.actor, issue_id, kind)
-    async with rt.adapter.session(caller) as session:
-        svc = rt.service(session)
+    async with rt.adapter.store(caller) as store:
+        svc = rt.service(store)
         issue = await svc.get(issue_id, scope_id=None)
         await svc.set_kind(issue, data.kind, actor=caller.actor)
         return await _thread_out(svc, await svc.thread(issue, include_internal=True), operator=True)

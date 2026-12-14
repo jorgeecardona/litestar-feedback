@@ -1,4 +1,4 @@
-"""Who is calling, and how to open a database session for them.
+"""Who is calling.
 
 Both plugins use these types. Neither plugin imports the other.
 """
@@ -6,12 +6,10 @@ Both plugins use these types. Neither plugin imports the other.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any
 
 from litestar import Request
-from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,11 +36,3 @@ class Caller:
 
 CallerResolver = Callable[[Request[Any, Any, Any]], Awaitable[Caller]]
 """Return the ``Caller`` for a request. Raise ``NotAuthorizedException`` when nobody is signed in."""
-
-SessionOpener = Callable[[Caller], AbstractAsyncContextManager[AsyncSession]]
-"""Open a session for one request, inside a transaction that commits on exit.
-
-The plugin passes the ``Caller`` so the host can prepare the session for it, for example
-``SET LOCAL app.tenant_id`` for row-level security, or a session that bypasses row-level
-security when ``caller.is_operator`` is true. An exception inside the block must roll back.
-"""
