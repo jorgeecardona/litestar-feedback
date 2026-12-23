@@ -7,7 +7,6 @@ needs:
       When the developer adds SupportPlugin, they can expose customer routes for
       filing and threading issues and operator routes for managing and replying to them,
       all stored in their own SQLAlchemy database.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-21, locator: "README.md#support-inbox"}
     proofs:
@@ -19,7 +18,6 @@ needs:
     text: >
       When the operator changes an issue's status, they can rely on the allowed
       transitions being enforced and receive 409 for moves that are not permitted.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-21, locator: "README.md#rules"}
     proofs:
@@ -31,7 +29,6 @@ needs:
       When a customer comments on a closed issue, they can open a follow-up issue
       linked to the closed one; an operator comment on a closed issue shall be rejected
       with 409.
-    must: true
     sources:
       - {kind: secondary, date: 2026-11-21, locator: "README.md#rules"}
     proofs:
